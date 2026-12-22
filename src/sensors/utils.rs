@@ -467,6 +467,22 @@ impl ProcessTracker {
                         if found {
                             break;
                         }
+                        // lxc (Proxmox VE, LXC, Incus), checked first so that
+                        // docker nested in a container counts for that container
+                        if let Some(id) = lxc_container_id(&cg.pathname) {
+                            debug!("lxc container matched : {}", &cg.pathname);
+                            let conf = std::fs::read_to_string(format!("/etc/pve/lxc/{id}.conf"))
+                                .unwrap_or_default();
+                            description
+                                .insert(String::from("container_scheduler"), String::from("lxc"));
+                            description.insert(String::from("container_id"), String::from(id));
+                            description.insert(
+                                String::from("container_names"),
+                                String::from(pve_conf_hostname(&conf).unwrap_or(id)),
+                            );
+                            found = true;
+                            continue;
+                        }
                         // docker
                         if self.regex_cgroup_docker.is_match(&cg.pathname) {
                             debug!("regex docker matched : {}", &cg.pathname); //coucou
@@ -815,7 +831,57 @@ pub fn current_system_time_since_epoch() -> Duration {
         .unwrap()
 }
 
+/// Returns the id of the LXC container a cgroup path belongs to: the VMID
+/// on Proxmox VE (`/lxc/<vmid>/...`), the container name on LXC 4+ and
+/// Incus (`/lxc.payload.<name>/...`). Host-side monitor processes
+/// (`/lxc.monitor/...`) are not part of the container.
+pub fn lxc_container_id(cgroup_path: &str) -> Option<&str> {
+    let rest = cgroup_path
+        .strip_prefix("/lxc/")
+        .or_else(|| cgroup_path.strip_prefix("/lxc.payload."))?;
+    rest.split('/').next().filter(|id| !id.is_empty())
+}
+
+/// Returns the `hostname:` of a Proxmox VE container config, ignoring the
+/// snapshot sections that follow the current config.
+pub fn pve_conf_hostname(conf: &str) -> Option<&str> {
+    conf.lines()
+        .take_while(|l| !l.starts_with('['))
+        .find_map(|l| l.strip_prefix("hostname:"))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+}
+
 mod tests {
+    #[test]
+    fn lxc_container_id_from_cgroup_path() {
+        use super::lxc_container_id;
+        assert_eq!(lxc_container_id("/lxc/101/ns/init.scope"), Some("101"));
+        assert_eq!(
+            lxc_container_id("/lxc/118/ns/system.slice/docker-cb6970b7e0a6.scope"),
+            Some("118")
+        );
+        assert_eq!(
+            lxc_container_id("/lxc.payload.web1/init.scope"),
+            Some("web1")
+        );
+        assert_eq!(lxc_container_id("/lxc.monitor/103"), None);
+        assert_eq!(
+            lxc_container_id("/system.slice/docker-cb6970b7e0a6.scope"),
+            None
+        );
+        assert_eq!(lxc_container_id("/lxc/"), None);
+    }
+
+    #[test]
+    fn pve_conf_hostname_skips_snapshots() {
+        use super::pve_conf_hostname;
+        let conf =
+            "arch: amd64\nhostname: bunker\nmemory: 512\n\n[before-upgrade]\nhostname: old\n";
+        assert_eq!(pve_conf_hostname(conf), Some("bunker"));
+        assert_eq!(pve_conf_hostname("[snap]\nhostname: old\n"), None);
+        assert_eq!(pve_conf_hostname(""), None);
+    }
 
     #[test]
     fn process_cmdline() {
